@@ -1,6 +1,7 @@
 package speed
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/KOBRIjK/proxychecker/internal/safe"
 )
 
 var (
@@ -38,6 +41,8 @@ type Speedtest struct{}
 func (Speedtest) Name() string { return "speedtest" }
 func (Speedtest) Cap() int64   { return 0 }
 
+var listClient = safe.Client(listTimeout)
+
 var fetchServers = func(search string) ([]ooklaServer, error) {
 	u, err := url.Parse(serverListURL)
 	if err == nil {
@@ -48,8 +53,7 @@ var fetchServers = func(search string) ([]ooklaServer, error) {
 		}
 		u.RawQuery = q.Encode()
 	}
-	client := &http.Client{Timeout: listTimeout}
-	resp, err := client.Get(u.String())
+	resp, err := listClient.Get(u.String())
 	if err != nil {
 		return nil, fmt.Errorf("speedtest server list: %w", err)
 	}
@@ -61,12 +65,26 @@ var fetchServers = func(search string) ([]ooklaServer, error) {
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&servers); err != nil {
 		return nil, fmt.Errorf("speedtest server list: %w", err)
 	}
+	if len(servers) > 50 {
+		return nil, errors.New("oversized server list")
+	}
+	for _, srv := range servers {
+		h, _, err := net.SplitHostPort(srv.Host)
+		if err != nil || !safe.HTTPS("https://"+srv.Host) {
+			return nil, errors.New("invalid speed test host")
+		}
+		if _, err := safe.Host(h); err != nil {
+			return nil, errors.New("invalid hostname")
+		}
+	}
 	return servers, nil
 }
 
 var probeServer = func(host string) time.Duration {
 	start := time.Now()
-	conn, err := net.DialTimeout("tcp", host, probeTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	defer cancel()
+	conn, err := safe.Dial(ctx, "tcp", host)
 	if err != nil {
 		return time.Hour
 	}
@@ -132,7 +150,7 @@ func (s Speedtest) Resolve(req Request) (Target, error) {
 
 func (Speedtest) target(srv ooklaServer) Target {
 	return Target{
-		URL:   fmt.Sprintf("http://%s/speedtest/random10000x10000.jpg?r=%d", srv.Host, rand.Int63()),
+		URL:   fmt.Sprintf("https://%s/speedtest/random10000x10000.jpg?r=%d", srv.Host, rand.Int63()),
 		Label: fmt.Sprintf("%s · %s · #%s", srv.Sponsor, srv.Name, srv.ID),
 	}
 }

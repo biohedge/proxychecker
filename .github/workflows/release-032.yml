@@ -1,0 +1,27 @@
+name: Attach verified v0.3.2 Windows build
+on:
+  push:
+    branches: [master]
+    paths: ['.github/workflows/release-032.yml']
+permissions: {}
+jobs:
+  attach:
+    if: github.repository == 'KOBRIjK/proxychecker' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify release tag and attach exact previously tested archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo=KOBRIjK/proxychecker
+          test "$(gh api "repos/$repo/git/ref/tags/v0.3.2" --jq .object.sha)" = 'fef4264fd9f7c70d62d094c42380551d706a5354'
+          test "$(gh api "repos/$repo/actions/runs/51923159000" --jq .conclusion)" = success
+          curl --fail --silent --show-error --location --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" "https://api.github.com/repos/$repo/actions/artifacts/17902761534/zip" --output 'ProxyChecker-0.3.2-Windows-x64.zip'
+          echo '73fbb2030efb2afc1d86bf38a83cf57b477671db3e848b5a36696d137919406c  ProxyChecker-0.3.2-Windows-x64.zip' | sha256sum --check --strict
+          gh release upload v0.3.2 'ProxyChecker-0.3.2-Windows-x64.zip' --repo "$repo"

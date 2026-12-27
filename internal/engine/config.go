@@ -1,35 +1,26 @@
 package engine
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strconv"
+	"strings"
 
-	"github.com/biohedge/proxychecker/internal/node"
+	"github.com/KOBRIjK/proxychecker/internal/safe"
+
+	"github.com/KOBRIjK/proxychecker/internal/node"
 )
 
 type instanceConfig struct {
 	Log       logConfig   `json:"log"`
-	Inbounds  []inbound   `json:"inbounds"`
 	Outbounds []outbound  `json:"outbounds"`
 	Routing   interface{} `json:"routing,omitempty"`
 }
 
 type logConfig struct {
 	LogLevel string `json:"loglevel"`
-}
-
-type inbound struct {
-	Listen   string          `json:"listen"`
-	Port     int             `json:"port"`
-	Protocol string          `json:"protocol"`
-	Settings inboundSettings `json:"settings"`
-}
-
-type inboundSettings struct {
-	Auth string `json:"auth"`
-	UDP  bool   `json:"udp"`
 }
 
 type outbound struct {
@@ -46,35 +37,27 @@ type muxConfig struct {
 }
 
 type vlessSettings struct {
-	Vnext []vnext `json:"vnext"`
-}
-
-type vnext struct {
-	Address string      `json:"address"`
-	Port    int         `json:"port"`
-	Users   []vlessUser `json:"users"`
-}
-
-type vlessUser struct {
+	Address    string `json:"address"`
+	Port       int    `json:"port"`
 	ID         string `json:"id"`
 	Encryption string `json:"encryption"`
 	Flow       string `json:"flow,omitempty"`
 }
 
 type streamSettings struct {
-	Network         string           `json:"network"`
-	Security        string           `json:"security,omitempty"`
-	TLSSettings     *tlsSettings     `json:"tlsSettings,omitempty"`
-	RealitySettings *realitySettings `json:"realitySettings,omitempty"`
-	WSSettings      *wsSettings      `json:"wsSettings,omitempty"`
-	GRPCCettings    *grpcSettings    `json:"grpcSettings,omitempty"`
-	TCPSettings     *tcpSettings     `json:"tcpSettings,omitempty"`
+	Network         string              `json:"network"`
+	Security        string              `json:"security,omitempty"`
+	TLSSettings     *tlsSettings        `json:"tlsSettings,omitempty"`
+	RealitySettings *realitySettings    `json:"realitySettings,omitempty"`
+	XHTTPSettings   *node.XHTTPSettings `json:"xhttpSettings,omitempty"`
+	WSSettings      *wsSettings         `json:"wsSettings,omitempty"`
+	GRPCCettings    *grpcSettings       `json:"grpcSettings,omitempty"`
+	TCPSettings     *tcpSettings        `json:"tcpSettings,omitempty"`
 }
 
 type tlsSettings struct {
-	ServerName    string `json:"serverName,omitempty"`
-	Fingerprint   string `json:"fingerprint,omitempty"`
-	AllowInsecure bool   `json:"allowInsecure,omitempty"`
+	ServerName  string `json:"serverName,omitempty"`
+	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
 type realitySettings struct {
@@ -86,8 +69,8 @@ type realitySettings struct {
 }
 
 type wsSettings struct {
-	Path    string            `json:"path,omitempty"`
-	Headers map[string]string `json:"headers,omitempty"`
+	Path string `json:"path,omitempty"`
+	Host string `json:"host,omitempty"`
 }
 
 type grpcSettings struct {
@@ -112,31 +95,55 @@ func BuildOutbound(n node.Node) (outbound, error) {
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port <= 0 || port > 65535 {
-		return outbound{}, fmt.Errorf("bad port %q", portStr)
+		return outbound{}, errors.New("bad port")
 	}
 
 	out := outbound{
 		Protocol: "vless",
-		Settings: vlessSettings{
-			Vnext: []vnext{{
-				Address: address,
-				Port:    port,
-				Users: []vlessUser{{
-					ID:         id,
-					Encryption: "none",
-					Flow:       p["flow"],
-				}},
-			}},
-		},
+		Settings: vlessSettings{Address: address, Port: port, ID: id, Encryption: "none", Flow: p["flow"]},
+	}
+	for key, val := range p {
+		switch strings.ToLower(key) {
+		case "allowinsecure", "insecure", "skipcertverify", "skip-cert-verify":
+			if val != "0" && !strings.EqualFold(val, "false") {
+				return outbound{}, blockedConfig("insecure TLS options rejected")
+			}
+		}
+		if strings.ContainsAny(val, "\r\n\x00") {
+			return outbound{}, blockedConfig("invalid characters in node")
+		}
+	}
+	if strings.EqualFold(p["fp"], "unsafe") {
+		return outbound{}, blockedConfig("unsafe TLS fingerprint")
+	}
+	if p["flow"] != "" && p["flow"] != "xtls-rprx-vision" && p["flow"] != "xtls-rprx-vision-udp443" {
+		return outbound{}, errors.New("unsupported VLESS flow")
+	}
+	encryption, err := validateEncryption(p["encryption"])
+	if err != nil {
+		return outbound{}, err
+	}
+	out.Settings.Encryption = encryption
+	if p["sni"] != "" {
+		if _, err := safe.Host(p["sni"]); err != nil {
+			return outbound{}, errors.New("invalid server name")
+		}
 	}
 
 	stream := &streamSettings{Network: "tcp"}
 	switch p["type"] {
-	case "", "tcp":
+	case "", "raw", "tcp":
 		stream.Network = "tcp"
 		if ht := p["headerType"]; ht != "" && ht != "none" {
 			stream.TCPSettings = &tcpSettings{Header: &tcpHeader{Type: ht}}
 		}
+	case "xhttp", "splithttp":
+		x, err := node.ParseXHTTP(p)
+		if err != nil {
+			return outbound{}, err
+		}
+		stream.Network = "xhttp"
+		stream.XHTTPSettings = x
 	case "ws":
 		stream.Network = "ws"
 		ws := &wsSettings{}
@@ -144,29 +151,40 @@ func BuildOutbound(n node.Node) (outbound, error) {
 			ws.Path = path
 		}
 		if host := p["host"]; host != "" {
-			ws.Headers = map[string]string{"Host": host}
+			ws.Host = host
 		}
 		stream.WSSettings = ws
 	case "grpc":
 		stream.Network = "grpc"
 		stream.GRPCCettings = &grpcSettings{ServiceName: p["serviceName"]}
 	default:
-		return outbound{}, fmt.Errorf("unsupported transport %q", p["type"])
+		return outbound{}, errors.New("unsupported transport")
 	}
 
 	switch p["security"] {
 	case "", "none":
-		stream.Security = "none"
+		return outbound{}, blockedConfig("unsupported security: TLS or REALITY required")
 	case "tls":
 		stream.Security = "tls"
 		stream.TLSSettings = &tlsSettings{
-			ServerName:    p["sni"],
-			Fingerprint:   p["fp"],
-			AllowInsecure: p["allowInsecure"] == "1" || p["allowInsecure"] == "true",
+			ServerName:  p["sni"],
+			Fingerprint: p["fp"],
 		}
 	case "reality":
 		if p["pbk"] == "" {
 			return outbound{}, errors.New("reality requires pbk (public key)")
+		}
+		if p["sni"] == "" {
+			return outbound{}, errors.New("REALITY requires SNI")
+		}
+		if key, err := base64.RawURLEncoding.DecodeString(p["pbk"]); err != nil || len(key) != 32 {
+			return outbound{}, errors.New("invalid REALITY public key")
+		}
+		if sid, err := hex.DecodeString(p["sid"]); err != nil || len(sid) > 8 {
+			return outbound{}, errors.New("invalid REALITY short ID")
+		}
+		if p["spx"] != "" && (!strings.HasPrefix(p["spx"], "/") || strings.ContainsAny(p["spx"], "?#%")) {
+			return outbound{}, errors.New("unsupported REALITY spider path")
 		}
 		stream.Security = "reality"
 		fp := p["fp"]
@@ -181,30 +199,15 @@ func BuildOutbound(n node.Node) (outbound, error) {
 			SpiderX:     p["spx"],
 		}
 	default:
-		return outbound{}, fmt.Errorf("unsupported security %q", p["security"])
+		return outbound{}, errors.New("unsupported security")
 	}
 	out.StreamSettings = stream
 	return out, nil
 }
 
-func buildInstanceJSON(n node.Node, socksPort int) ([]byte, error) {
-	out, err := BuildOutbound(n)
-	if err != nil {
-		return nil, err
-	}
-	cfg := instanceConfig{
-		Log: logConfig{LogLevel: "none"},
-		Inbounds: []inbound{{
-			Listen:   "127.0.0.1",
-			Port:     socksPort,
-			Protocol: "socks",
-			Settings: inboundSettings{Auth: "noauth", UDP: false},
-		}},
+func buildInstanceJSON(out outbound) ([]byte, error) {
+	return json.Marshal(instanceConfig{
+		Log:       logConfig{LogLevel: "none"},
 		Outbounds: []outbound{out},
-	}
-	b, err := json.Marshal(cfg)
-	if err != nil {
-		return nil, err
-	}
-	return b, nil
+	})
 }

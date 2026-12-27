@@ -12,71 +12,59 @@ import (
 	"testing"
 	"time"
 
-	"github.com/biohedge/proxychecker/internal/node"
+	"github.com/KOBRIjK/proxychecker/internal/node"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	xcore "github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/infra/conf/serial"
-	"golang.org/x/net/proxy"
 )
 
 func TestStartLifecycle(t *testing.T) {
-	t.Parallel()
-
-	n := node.Node{Protocol: "vless", Params: map[string]string{
-		"uuid":    "8f1e2f61-e722-4b91-8003-5c6d663745b2",
-		"address": "127.0.0.1",
-		"port":    "1",
-	}}
-	addr, stop, err := NewXrayCore().Start(n)
+	n := params("address", "1.1.1.1", "security", "tls", "sni", "example.com")
+	p, nodes, err := Open([]node.Node{n, params("address", "127.0.0.1", "security", "tls")}, 2, time.Second)
 	require.NoError(t, err)
-	require.NotNil(t, stop)
-	defer stop()
-
-	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	defer p.Close()
+	tunnel, stop, err := p.Start(nodes[0])
 	require.NoError(t, err)
-	conn.Close()
-
+	require.NotNil(t, tunnel.DialContext)
 	stop()
-	stop()
+	_, _, err = p.Start(nodes[1])
+	require.Error(t, err)
+	assert.Empty(t, nodes[1].Params)
 }
 
-func TestStartBadNode(t *testing.T) {
-	t.Parallel()
-
-	n := node.Node{Protocol: "vless", Params: map[string]string{"address": "example.com"}}
-	_, _, err := NewXrayCore().Start(n)
-	assert.ErrorContains(t, err, "missing address, port or uuid")
+func TestNoListener(t *testing.T) {
+	out, err := BuildOutbound(params("security", "tls"))
+	require.NoError(t, err)
+	b, err := buildInstanceJSON(out)
+	require.NoError(t, err)
+	assert.NotContains(t, string(b), "inbounds")
+	assert.NotContains(t, string(b), "allowInsecure")
 }
 
 func TestTunnelRoundTrip(t *testing.T) {
-	t.Parallel()
-
 	const uuid = "8f1e2f61-e722-4b91-8003-5c6d663745b2"
-
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(w, "pong-through-tunnel")
 	}))
 	t.Cleanup(upstream.Close)
-
-	serverPort := startVlessServer(t, uuid)
-
-	client := node.Node{Protocol: "vless", Params: map[string]string{
-		"uuid":    uuid,
-		"address": "127.0.0.1",
-		"port":    fmt.Sprint(serverPort),
-	}}
-	socksAddr, stop, err := NewXrayCore().Start(client)
+	serverPort := startVlessServer(t, uuid, upstream.Listener.Addr().(*net.TCPAddr).Port)
+	// Only the fixture can build plaintext loopback. Blackhole is the default
+	// to catch any regression in the forced outbound selection.
+	config := fmt.Sprintf(`{"log":{"loglevel":"none"},"outbounds":[
+		{"protocol":"blackhole","tag":"blocked"},
+		{"protocol":"vless","tag":"test","settings":{"address":"127.0.0.1","port":%d,"id":"%s","encryption":"none"}}]}`, serverPort, uuid)
+	cfg, err := serial.LoadJSONConfig(bytes.NewBufferString(config))
 	require.NoError(t, err)
-	defer stop()
-
-	dialer, err := proxy.SOCKS5("tcp", socksAddr, nil, proxy.Direct)
+	inst, err := xcore.New(cfg)
 	require.NoError(t, err)
-	ctxDialer, ok := dialer.(proxy.ContextDialer)
-	require.True(t, ok)
-
+	defer inst.Close()
+	require.NoError(t, inst.Start())
+	p := &Pool{core: inst, tags: map[int]string{0: "test"}}
+	tunnel, _, err := p.Start(node.Node{})
+	require.NoError(t, err)
 	httpClient := &http.Client{
-		Transport: &http.Transport{DialContext: ctxDialer.DialContext},
+		Transport: &http.Transport{DialContext: tunnel.DialContext},
 		Timeout:   10 * time.Second,
 	}
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, upstream.URL+"/ping", nil)
@@ -90,7 +78,7 @@ func TestTunnelRoundTrip(t *testing.T) {
 	assert.Equal(t, "pong-through-tunnel", string(body))
 }
 
-func startVlessServer(t *testing.T, uuid string) int {
+func startVlessServer(t *testing.T, uuid string, targetPort int) int {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -108,7 +96,16 @@ func startVlessServer(t *testing.T, uuid string) int {
 				"decryption": "none",
 			},
 		}},
-		"outbounds": []any{map[string]any{"protocol": "freedom"}},
+		"outbounds": []any{map[string]any{
+			"protocol": "freedom",
+			"settings": map[string]any{
+				// This fixture can reach only the local test HTTP endpoint.
+				"firewall": []any{
+					map[string]any{"action": "allow", "ip": []string{"127.0.0.1/32"}, "port": targetPort},
+					map[string]any{"action": "block"},
+				},
+			},
+		}},
 	}
 	b, err := json.Marshal(cfg)
 	require.NoError(t, err)

@@ -5,8 +5,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/biohedge/proxychecker/internal/node"
-	"github.com/biohedge/proxychecker/internal/runner"
+	"github.com/KOBRIjK/proxychecker/internal/node"
+	"github.com/KOBRIjK/proxychecker/internal/runner"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 )
@@ -68,7 +68,6 @@ var (
 	dimStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
 	okStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("46"))
 	speedColStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("51"))
-	italStyle     = lipgloss.NewStyle().Italic(true)
 )
 
 func New(nodes []node.Node, opts runner.Options) (Model, tea.Cmd) {
@@ -165,11 +164,8 @@ func (m Model) View() string {
 	if m.curActive && m.results == nil {
 		b.WriteString("\n")
 		sp := dimStyle.Render(spinnerFrames[m.frame])
-		name := m.curName
-		if len(name) > 40 {
-			name = name[:39] + "…"
-		}
-		label := m.opts.Speed.Label
+		name := truncate(node.Display(m.curName), 40)
+		label := node.Display(m.opts.Speed.Label)
 		b.WriteString(fmt.Sprintf("  %s %s · %s · %.1f/%.1f MiB", sp, name, label, mib(m.curDone), mib(m.curTotal)))
 		if m.curMbps > 0 {
 			b.WriteString(speedColStyle.Render(fmt.Sprintf("  %.1f Mbps", m.curMbps)))
@@ -199,43 +195,7 @@ func (m Model) line(label string, done, total int) string {
 }
 
 func FinalTable(results []runner.Result) string {
-	nameW := len("SERVER")
-	for _, r := range results {
-		if len(r.Node.Name) > nameW {
-			nameW = len(r.Node.Name)
-		}
-	}
-	head := fmt.Sprintf("  %-*s  %5s  %6s  %10s  %s", nameW, "SERVER", "TCP", "PING", "SPEED", "STATUS")
 	var b strings.Builder
-	b.WriteString(titleStyle.Render(head) + "\n")
-	b.WriteString(dimStyle.Render(strings.Repeat("─", len(head)-2)) + "\n")
-	for _, r := range results {
-		tcp := "-"
-		if r.TCPPing > 0 {
-			tcp = fmt.Sprintf("%dms", r.TCPPing.Milliseconds())
-		}
-		ping := "-"
-		if r.Latency > 0 {
-			ping = fmt.Sprintf("%dms", r.Latency.Milliseconds())
-		}
-		speed := "-"
-		if r.SpeedMbps > 0 {
-			speed = fmt.Sprintf("%.1f Mbps", r.SpeedMbps)
-		}
-		row := fmt.Sprintf("  %-*s  %5s  %6s  %10s", nameW, r.Node.Name, tcp, ping, speed)
-		switch r.Status {
-		case runner.StatusAlive:
-			b.WriteString(row +
-				fmt.Sprintf("  %s", okStyle.Render("ALIVE")) + "\n")
-		case runner.StatusDead:
-			detail := ""
-			if r.Err != "" {
-				detail = dimStyle.Render(fmt.Sprintf(" (%s)", truncate(r.Err, 50)))
-			}
-			b.WriteString(dimStyle.Render(row+"  DEAD") + detail + "\n")
-		default:
-			b.WriteString(dimStyle.Render(row+"  ") + italStyle.Render("UNSUPPORTED") + "\n")
-		}
-	}
+	RenderPlain(&b, results)
 	return b.String()
 }

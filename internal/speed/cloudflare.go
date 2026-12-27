@@ -3,6 +3,8 @@ package speed
 import (
 	"errors"
 	"fmt"
+
+	"github.com/KOBRIjK/proxychecker/internal/safe"
 )
 
 const (
@@ -52,10 +54,10 @@ func (DirectURL) Name() string { return "url" }
 func (DirectURL) Cap() int64   { return 0 }
 
 func (DirectURL) Resolve(req Request) (Target, error) {
-	if req.URL == "" {
+	if !safe.HTTPS(req.URL) {
 		return Target{}, errors.New("url provider requires a URL (--speed-url)")
 	}
-	return Target{URL: req.URL, Label: req.URL}, nil
+	return Target{URL: req.URL, Label: "custom HTTPS"}, nil
 }
 
 func (DirectURL) Secondary(req Request) (Target, bool) {

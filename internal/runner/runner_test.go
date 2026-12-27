@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/biohedge/proxychecker/internal/engine"
-	"github.com/biohedge/proxychecker/internal/node"
-	"github.com/biohedge/proxychecker/internal/speed"
+	"github.com/KOBRIjK/proxychecker/internal/engine"
+	"github.com/KOBRIjK/proxychecker/internal/node"
+	"github.com/KOBRIjK/proxychecker/internal/speed"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -27,14 +27,14 @@ type fakeEngine struct {
 }
 
 func (f *fakeEngine) Protocol() string { return "fake" }
-func (f *fakeEngine) Start(node.Node) (string, func(), error) {
+func (f *fakeEngine) Start(node.Node) (engine.Tunnel, func(), error) {
 	if f.startErr != nil {
-		return "", nil, f.startErr
+		return engine.Tunnel{}, nil, f.startErr
 	}
 	if f.addr != "" {
-		return f.addr, func() {}, nil
+		return engine.Tunnel{Tag: f.addr}, func() {}, nil
 	}
-	return "127.0.0.1:1", func() {}, nil
+	return engine.Tunnel{Tag: "fake"}, func() {}, nil
 }
 
 func fakeFind(eng engine.Engine) findFunc {
@@ -67,16 +67,16 @@ func TestAvailabilityVerdictsAndIsolation(t *testing.T) {
 		}
 		return &fakeEngine{addr: "socks://" + n.Name}, nil
 	}
-	probe := func(addr, _ string) (int, time.Duration, error) {
-		o := outcomes[addr[len("socks://"):]]
+	probe := func(addr engine.Tunnel, _ string) (int, time.Duration, error) {
+		o := outcomes[addr.Tag[len("socks://"):]]
 		return o.status, 5 * time.Millisecond, o.err
 	}
 
 	results := availabilityWith(nodes, Options{WaveSize: 8}, find, probe)
 	require.Len(t, results, 5)
 	assert.Equal(t, StatusAlive, results[0].Status)
-	assert.Equal(t, StatusDead, results[1].Status)
-	assert.Contains(t, results[1].Err, "unexpected status 500")
+	assert.Equal(t, StatusUnstable, results[1].Status)
+	assert.Contains(t, results[1].Err, "HTTP 500")
 	assert.Equal(t, StatusDead, results[2].Status)
 	assert.Equal(t, StatusDead, results[3].Status)
 	assert.Contains(t, results[3].Err, "port busy")
@@ -89,7 +89,7 @@ func TestAvailabilityAliveOnlyOn2xx(t *testing.T) {
 
 	nodes := []node.Node{mkNode("s200"), mkNode("s299"), mkNode("s300"), mkNode("s199")}
 	codes := map[string]int{"s200": 200, "s299": 299, "s300": 300, "s199": 199}
-	results := availabilityWith(nodes, Options{WaveSize: 4}, fakeFind(&fakeEngine{}), func(_ string, _ string) (int, time.Duration, error) {
+	results := availabilityWith(nodes, Options{WaveSize: 4}, fakeFind(&fakeEngine{}), func(_ engine.Tunnel, _ string) (int, time.Duration, error) {
 		return 200, time.Millisecond, nil
 	})
 	require.Len(t, results, 4)
@@ -100,7 +100,7 @@ func TestAvailabilityAliveOnlyOn2xx(t *testing.T) {
 func TestAvailabilityLatencyRecorded(t *testing.T) {
 	t.Parallel()
 
-	results := availabilityWith([]node.Node{mkNode("a")}, Options{WaveSize: 1}, fakeFind(&fakeEngine{}), func(_ string, _ string) (int, time.Duration, error) {
+	results := availabilityWith([]node.Node{mkNode("a")}, Options{WaveSize: 1}, fakeFind(&fakeEngine{}), func(_ engine.Tunnel, _ string) (int, time.Duration, error) {
 		return 204, 42 * time.Millisecond, nil
 	})
 	assert.Equal(t, 42*time.Millisecond, results[0].Latency)
@@ -116,7 +116,7 @@ func TestAvailabilityRespectsWaveSize(t *testing.T) {
 	}
 
 	var cur, peak atomic.Int64
-	probe := func(_, _ string) (int, time.Duration, error) {
+	probe := func(_ engine.Tunnel, _ string) (int, time.Duration, error) {
 		c := cur.Add(1)
 		for {
 			p := peak.Load()
@@ -149,7 +149,7 @@ func TestProgressStartsAtZero(t *testing.T) {
 			avail = append(avail, [2]int{d, tot})
 			mu.Unlock()
 		}
-	}}, fakeFind(&fakeEngine{}), func(_, _ string) (int, time.Duration, error) { return 204, 0, nil })
+	}}, fakeFind(&fakeEngine{}), func(_ engine.Tunnel, _ string) (int, time.Duration, error) { return 204, 0, nil })
 	require.Len(t, availRes, 2)
 	mu.Lock()
 	assert.Equal(t, [2]int{0, 2}, avail[0])
@@ -163,7 +163,7 @@ func TestProgressStartsAtZero(t *testing.T) {
 			speedEv = append(speedEv, [2]int{d, tot})
 			mu.Unlock()
 		}
-	}}, fakeFind(&fakeEngine{}), func(_ string, _ string, _ int64, _ func(int64)) (downloadResult, error) {
+	}}, fakeFind(&fakeEngine{}), func(_ engine.Tunnel, _ string, _ int64, _ func(int64)) (downloadResult, error) {
 		return downloadResult{bytes: 100, elapsed: time.Second}, nil
 	})
 	mu.Lock()
@@ -187,7 +187,7 @@ func TestSpeedPhaseSerialOnlyAlive(t *testing.T) {
 	type span struct{ start, end time.Time }
 	var spans []span
 
-	download := func(_ string, _ string, maxBytes int64, _ func(int64)) (downloadResult, error) {
+	download := func(_ engine.Tunnel, _ string, maxBytes int64, _ func(int64)) (downloadResult, error) {
 		mu.Lock()
 		s := span{start: time.Now()}
 		mu.Unlock()
@@ -217,7 +217,7 @@ func TestSpeedPhasePartialDownloadCounts(t *testing.T) {
 
 	rs := []Result{{Node: mkNode("slow-but-alive"), Status: StatusAlive}}
 	var calls atomic.Int32
-	download := func(_ string, url string, maxBytes int64, _ func(int64)) (downloadResult, error) {
+	download := func(_ engine.Tunnel, url string, maxBytes int64, _ func(int64)) (downloadResult, error) {
 		calls.Add(1)
 		assert.Contains(t, url, "speed.cloudflare.com")
 		return downloadResult{bytes: maxBytes / 4, elapsed: 2 * time.Second}, context.DeadlineExceeded
@@ -237,13 +237,13 @@ func TestMeasureSpeedDoesNotFallbackAfterWarmup(t *testing.T) {
 	t.Parallel()
 
 	var calls atomic.Int32
-	download := func(_ string, url string, _ int64, _ func(int64)) (downloadResult, error) {
+	download := func(_ engine.Tunnel, url string, _ int64, _ func(int64)) (downloadResult, error) {
 		calls.Add(1)
 		assert.Contains(t, url, "speed.cloudflare.com")
 		return downloadResult{bytes: 2 << 20, sampleBytes: 1 << 20, elapsed: time.Second}, context.DeadlineExceeded
 	}
 
-	result, err := measureSpeedWith(download, "proxy", Options{
+	result, err := measureSpeedWith(download, engine.Tunnel{}, Options{
 		SpeedBytes:  4 << 20,
 		Speed:       speed.Target{URL: "https://speed.cloudflare.com/download"},
 		SpeedSecond: &speed.Target{URL: "https://fallback.example/download"},
@@ -259,11 +259,18 @@ func TestReadDownloadBodySeparatesWarmupFromSample(t *testing.T) {
 	t.Parallel()
 
 	for _, payload := range []int64{15 << 20, 70 << 20} {
-		result, err := readDownloadBody(&finiteReader{remaining: payload, err: io.EOF}, payload, nil)
+		// A memory-only read can fit within one Windows clock tick.
+		const delay = 25 * time.Millisecond
+		warmup := warmupBytes(payload)
+		body := io.MultiReader(
+			&finiteReader{remaining: warmup, err: io.EOF},
+			&finiteReader{remaining: payload - warmup, err: io.EOF, delay: delay},
+		)
+		result, err := readDownloadBody(body, payload, nil)
 		require.NoError(t, err)
 		assert.Equal(t, payload, result.bytes)
 		assert.Equal(t, payload-warmupBytes(payload), result.sampleBytes)
-		assert.Positive(t, result.elapsed)
+		assert.GreaterOrEqual(t, result.elapsed, delay)
 	}
 }
 
@@ -273,7 +280,7 @@ func TestSpeedPhaseUsesSteadyStateSampleForDifferentPayloads(t *testing.T) {
 	const rateBytesPerSecond = int64(1 << 20)
 	measure := func(payload int64) float64 {
 		rs := []Result{{Node: mkNode("node"), Status: StatusAlive}}
-		download := func(_ string, _ string, maxBytes int64, _ func(int64)) (downloadResult, error) {
+		download := func(_ engine.Tunnel, _ string, maxBytes int64, _ func(int64)) (downloadResult, error) {
 			sampleBytes := maxBytes - warmupBytes(maxBytes)
 			return downloadResult{
 				bytes:       maxBytes,
@@ -364,7 +371,7 @@ func TestSpeedPhaseFallbackRetry(t *testing.T) {
 
 	rs := []Result{{Node: mkNode("flaky"), Status: StatusAlive}}
 	var calls atomic.Int32
-	download := func(_ string, url string, _ int64, _ func(int64)) (downloadResult, error) {
+	download := func(_ engine.Tunnel, url string, _ int64, _ func(int64)) (downloadResult, error) {
 		if calls.Add(1) == 1 {
 			assert.Contains(t, url, "__down?bytes=500")
 			return downloadResult{}, errors.New("boom")
@@ -406,4 +413,16 @@ func TestRankAllDeadKeepsInputOrder(t *testing.T) {
 	require.Len(t, got, 2)
 	assert.Equal(t, "d1", got[0].Node.Name)
 	assert.Equal(t, "d2", got[1].Node.Name)
+}
+
+// A missing dialer must never fall back to the user's normal network.
+func TestNoDirectFallback(t *testing.T) {
+	_, _, err := tunnelClient(engine.Tunnel{}, time.Second, time.Second)
+	require.Error(t, err)
+}
+
+func TestRankPrefersLatencyAndJitter(t *testing.T) {
+	a := Result{Node: mkNode("fast"), Status: StatusAlive, Latency: 200 * time.Millisecond, Jitter: 100 * time.Millisecond, SpeedMbps: 200}
+	b := Result{Node: mkNode("stable"), Status: StatusAlive, Latency: 100 * time.Millisecond, Jitter: 10 * time.Millisecond, SpeedMbps: 10}
+	require.Equal(t, "stable", Rank([]Result{a, b})[0].Node.Name)
 }

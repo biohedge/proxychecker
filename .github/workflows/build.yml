@@ -1,73 +1,60 @@
-name: build
-
+name: Windows x64
 on:
   push:
     branches: [master]
-    tags: ['v*']
-  pull_request:
-
+  workflow_dispatch:
 permissions:
-  contents: write
-
+  contents: read
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        include:
-          - { goos: linux, goarch: amd64 }
-          - { goos: linux, goarch: arm64 }
-          - { goos: darwin, goarch: amd64 }
-          - { goos: darwin, goarch: arm64 }
-          - { goos: windows, goarch: amd64, ext: .exe }
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      GOTOOLCHAIN: local
+      CGO_ENABLED: '0'
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version-file: go.mod
-
-      - name: Lint
-        run: |
-          go vet ./...
-          test -z "$(gofmt -l .)" || { echo "gofmt needed:"; gofmt -l .; exit 1; }
-
-      - name: Unit tests
-        run: go test ./... -count=1 -skip '^TestTunnelRoundTrip$|^TestStartLifecycle$'
-
-      - name: E2E tests
-        run: go test ./internal/engine/ -count=1 -run '^TestTunnelRoundTrip$|^TestStartLifecycle$'
-
-      - name: Build
-        env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-        run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF_NAME#v}"
-          else
-            VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo "${GITHUB_SHA::7}")"
-          fi
-          mkdir -p dist
-          go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
-            -o "dist/proxychecker-${GOOS}-${GOARCH}${{ matrix.ext }}" ./cmd/proxychecker
-
-      - uses: actions/upload-artifact@v4
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          name: proxychecker-${{ matrix.goos }}-${{ matrix.goarch }}
+          go-version: '1.27.5'
+          cache: false
+      - name: Verify and build Windows binary
+        shell: bash
+        run: bash ci.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ProxyChecker-0.3.3-Windows-x64
           path: dist/
-
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
-    runs-on: ubuntu-latest
+          if-no-files-found: error
+          retention-days: 30
+  release-033:
+    needs: verify
+    if: github.repository == 'KOBRIjK/proxychecker' && github.ref == 'refs/heads/master' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
+          name: ProxyChecker-0.3.3-Windows-x64
           path: dist
-          merge-multiple: true
-
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*
-          generate_release_notes: true
+      - name: Publish verified Windows x64 release once
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo=KOBRIjK/proxychecker
+          if gh release view v0.3.3 --repo "$repo" >/dev/null 2>&1; then
+            exit 0
+          fi
+          (cd dist && sha256sum --check --strict SHA256SUMS.txt)
+          name=ProxyChecker-0.3.3-Windows-x64.zip
+          (cd dist && zip -q "../$name" ProxyChecker.exe SHA256SUMS.txt README.md Check-Servers.cmd Check-Speed.cmd)
+          digest="$(sha256sum "$name" | cut -d' ' -f1)"
+          printf '%s  %s\n' "$digest" "$name" > "$name.sha256"
+          printf '%s\n\n%s\n\n%s\n' 'Windows x64: independent Telegram Web and YouTube Web throughput, 15 HTTPS checks, HTTP/transport diagnostics, bounded VLESS encryption, stability ranking and optional CSV. Web asset speeds are not MTProto or video streaming speeds. Unsigned executable.' "CI: https://github.com/$repo/actions/runs/$GITHUB_RUN_ID" "SHA-256 ZIP: $digest" > notes.txt
+          gh release create v0.3.3 "$name" "$name.sha256" --repo "$repo" --target "$GITHUB_SHA" --title 'ProxyChecker 0.3.3 — Windows x64' --notes-file notes.txt

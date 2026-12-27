@@ -20,11 +20,14 @@ const sampleList = `[
 
 func withFakeList(t *testing.T, body string, status int) {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(status)
 		fmt.Fprint(w, body)
 	}))
 	t.Cleanup(srv.Close)
+	oldClient := listClient
+	listClient = srv.Client()
+	t.Cleanup(func() { listClient = oldClient })
 	oldURL := serverListURL
 	setListURL(srv.URL)
 	t.Cleanup(func() { setListURL(oldURL) })
@@ -94,14 +97,15 @@ func TestDirectURLProvider(t *testing.T) {
 
 func TestSpeedtestRegionFilter(t *testing.T) {
 	withFakeList(t, sampleList, http.StatusOK)
+	withProbes(t, map[string]time.Duration{})
 
 	tgt, err := Speedtest{}.Resolve(Request{Region: "PL"})
 	require.NoError(t, err)
-	assert.True(t, strings.HasPrefix(tgt.URL, "http://waw-"), tgt.URL)
+	assert.True(t, strings.HasPrefix(tgt.URL, "https://waw-"), tgt.URL)
 
 	tgt, err = Speedtest{}.Resolve(Request{Region: "austria"})
 	require.NoError(t, err)
-	assert.True(t, strings.HasPrefix(tgt.URL, "http://vie-"), tgt.URL)
+	assert.True(t, strings.HasPrefix(tgt.URL, "https://vie-"), tgt.URL)
 
 	_, err = Speedtest{}.Resolve(Request{Region: "moon"})
 	require.Error(t, err)
@@ -113,7 +117,7 @@ func TestSpeedtestPinnedIDOverridesRegion(t *testing.T) {
 
 	tgt, err := Speedtest{}.Resolve(Request{Region: "PL", ServerID: "200"})
 	require.NoError(t, err)
-	assert.True(t, strings.HasPrefix(tgt.URL, "http://vie-"), tgt.URL)
+	assert.True(t, strings.HasPrefix(tgt.URL, "https://vie-"), tgt.URL)
 
 	_, err = Speedtest{}.Resolve(Request{ServerID: "999"})
 	require.Error(t, err)
@@ -130,7 +134,7 @@ func TestSpeedtestAutoPicksLowestRTT(t *testing.T) {
 
 	tgt, err := Speedtest{}.Resolve(Request{})
 	require.NoError(t, err)
-	assert.True(t, strings.HasPrefix(tgt.URL, "http://vie-"), tgt.URL)
+	assert.True(t, strings.HasPrefix(tgt.URL, "https://vie-"), tgt.URL)
 	assert.Contains(t, tgt.Label, "#200")
 }
 

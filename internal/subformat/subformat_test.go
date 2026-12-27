@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/KOBRIjK/proxychecker/internal/safe"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -101,13 +102,14 @@ func TestClassicFormatSkipsGarbageLines(t *testing.T) {
 	require.Len(t, nodes, 2)
 }
 
-func TestUnrecognizedBodyFailsWithSupportedFormats(t *testing.T) {
+func TestUnrecognizedBodyFailsWithSafeFormatHint(t *testing.T) {
 	t.Parallel()
 
 	_, err := parseBody([]byte(`{"some": "json"}`))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "unrecognized subscription format")
-	assert.Contains(t, err.Error(), "classic-base64-vless")
+	assert.ErrorIs(t, err, jsonFormat)
+	_, err = parseBody([]byte("not a supported subscription"))
+	assert.ErrorIs(t, err, other)
 }
 
 func TestEmptySubscriptionFails(t *testing.T) {
@@ -121,12 +123,12 @@ func TestEmptySubscriptionFails(t *testing.T) {
 func TestResolveFetchesURL(t *testing.T) {
 	t.Parallel()
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(base64Sub(wsLink)))
 	}))
 	defer srv.Close()
 
-	nodes, err := Resolve([]string{srv.URL})
+	nodes, err := resolve([]string{srv.URL}, srv.Client())
 	require.NoError(t, err)
 	require.Len(t, nodes, 1)
 	assert.Equal(t, "WS Node", nodes[0].Name)
@@ -142,4 +144,34 @@ func TestResolveDirectLinks(t *testing.T) {
 
 func base64Encode(s string) string {
 	return base64.StdEncoding.EncodeToString([]byte(s))
+}
+
+func TestNoSecretOnFailure(t *testing.T) {
+	for _, raw := range []string{"http://example.org/PRIVATE", "vless://PRIVATE@bad", "https://127.0.0.1/PRIVATE"} {
+		_, err := Resolve([]string{raw})
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "PRIVATE")
+	}
+}
+
+func TestBoundedInputAndLabels(t *testing.T) {
+	n, err := ParseVlessLink(strings.Split(wsLink, "#")[0] + "#ok%1B%0D%0A%E2%80%AE")
+	require.NoError(t, err)
+	assert.Equal(t, "ok", n.Name)
+	_, err = parseBody([]byte(strings.Repeat(wsLink+"\n", MaxNodes+1)))
+	require.Error(t, err)
+}
+
+func TestRedirectIsNotFollowed(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/start" {
+			t.Error("redirect followed")
+		}
+		http.Redirect(w, r, "/other", http.StatusFound)
+	}))
+	defer srv.Close()
+	client := srv.Client()
+	client.CheckRedirect = safe.NoRedirect
+	_, err := resolve([]string{srv.URL + "/start"}, client)
+	require.Error(t, err)
 }
